@@ -1,0 +1,474 @@
+import { 
+  getFirestore, collection, doc, onSnapshot, writeBatch, serverTimestamp, deleteDoc, getDocs
+} from 'firebase/firestore';
+import { 
+  getAuth, signInAnonymously, signInWithCustomToken, onAuthStateChanged 
+} from 'firebase/auth';
+
+// --- Configuration & Firebase Setup ---
+const firebaseConfig = JSON.parse(__firebase_config);
+const app = initializeApp(firebaseConfig);
+const db = getFirestore(app);
+const auth = getAuth(app);
+const appId = typeof __app_id !== 'undefined' ? __app_id : 'fashof-training-final-2026-v7';
+
+const ADMIN_PASSCODE = "111"; 
+const LOGO_URL = "https://www.fascino.co.th/media/logo/stores/1/Logo-Fascino.png";
+
+const App = () => {
+  const [user, setUser] = useState(null);
+  const [data, setData] = useState([]);
+  const [loading, setLoading] = useState(true);
+  const [searchTerm, setSearchTerm] = useState('');
+  const [selectedPerson, setSelectedPerson] = useState(null);
+  const [isAdmin, setIsAdmin] = useState(false);
+  const [showAdminLogin, setShowAdminLogin] = useState(false);
+  const [passcode, setPasscode] = useState('');
+  const [imageError, setImageError] = useState(false);
+  const [uploading, setUploading] = useState(false);
+  const [lastUpdated, setLastUpdated] = useState('');
+  const [dbStatus, setDbStatus] = useState('connecting');
+
+  // 1. Authentication
+  useEffect(() => {
+    const initAuth = async () => {
+      try {
+        if (typeof __initial_auth_token !== 'undefined' && __initial_auth_token) {
+          await signInWithCustomToken(auth, __initial_auth_token);
+        } else {
+          await signInAnonymously(auth);
+        }
+      } catch (err) {
+        console.error("Auth failed:", err);
+      }
+    };
+    initAuth();
+    const unsubscribe = onAuthStateChanged(auth, (u) => {
+      setUser(u);
+      if (!u) setTimeout(() => setLoading(false), 3000);
+    });
+    return () => unsubscribe();
+  }, []);
+
+  // 2. Database Sync
+  useEffect(() => {
+    if (!user) return;
+    const dataCol = collection(db, 'artifacts', appId, 'public', 'data', 'participants');
+    const metaDoc = doc(db, 'artifacts', appId, 'public', 'data', 'metadata', 'config');
+
+    const unsubscribeData = onSnapshot(dataCol, (snapshot) => {
+      const items = snapshot.docs.map(d => ({ id: d.id, ...d.data() }));
+      const validParticipants = items.filter(item => 
+        item['ชื่อ-สกุล'] && 
+        item['ชื่อ-สกุล'] !== 'ชื่อ-สกุล' && 
+        !isNaN(String(item['รหัสพนักงาน'])) &&
+        String(item['รหัสพนักงาน']).length > 2
+      );
+      setData(validParticipants);
+      setLoading(false);
+      setDbStatus(validParticipants.length > 0 ? 'online' : 'empty');
+    });
+
+    const unsubscribeMeta = onSnapshot(metaDoc, (docSnap) => {
+      if (docSnap.exists()) {
+        const meta = docSnap.data();
+        if (meta.updatedAt && typeof meta.updatedAt.toDate === 'function') {
+          const date = meta.updatedAt.toDate();
+          setLastUpdated(date.toLocaleDateString('th-TH', { 
+            day: 'numeric', month: 'short', year: '2-digit', hour: '2-digit', minute: '2-digit' 
+          }));
+        }
+      }
+    });
+
+    return () => { unsubscribeData(); unsubscribeMeta(); };
+  }, [user]);
+
+  // 3. Roommates Logic
+  const roommates = useMemo(() => {
+    if (!selectedPerson || !selectedPerson['หมายเลขห้อง'] || selectedPerson['หมายเลขห้อง'] === '-') return [];
+    return data.filter(p => 
+      String(p['ตึก']) === String(selectedPerson['ตึก']) && 
+      String(p['หมายเลขห้อง']) === String(selectedPerson['หมายเลขห้อง']) && 
+      String(p.id) !== String(selectedPerson.id)
+    );
+  }, [selectedPerson, data]);
+
+  // 4. Data Parsing (Updated for 07052026.csv structure)
+  const parseLatestCSV = (csvText) => {
+    const lines = csvText.split(/\r?\n/).filter(line => line.trim() !== '');
+    if (lines.length === 0) return [];
+
+    // หัวข้อตามไฟล์ล่าสุด (หมายเหตุหายไป, มีที่นั่งอบรม, ลำดับประกาศ, Bus/Van ภาษาอังกฤษ)
+    const headers = [
+      "ตึก", "หมายเลขห้อง", "รหัสพนักงาน", "ชื่อ-สกุล", "ชื่อเล่น", "ตำแหน่ง", "สาขา/แผนก", "แพ้อาหาร", 
+      "ที่นั่งอบรม", "ลำดับรับประกาศ", "โต๊ะทานข้าว", "การเดินทางขาไป", "การเดินทางขากลับ", "Area",
+      "go_Bus 1", "go_Bus 2", "go_Bus 3", "go_Bus 4", "go_Van 1", "go_Van 2", "go_Van 3", "go_Bus 5", "go_Van 4",
+      "back_Bus 1", "back_Bus 2", "back_Bus 3", "back_Bus 4", "back_Van 1", "back_Van 2", "back_Van 3", "back_Bus 5", "back_Van 4",
+      "เดินทางเอง"
+    ];
+
+    const results = [];
+    lines.forEach((line) => {
+      const values = line.split(/,(?=(?:(?:[^"]*"){2})*[^"]*$)/).map(v => v.trim().replace(/^"|"$/g, ''));
+      const entry = {};
+      headers.forEach((h, i) => {
+        entry[h] = values[i] || '';
+      });
+      
+      const empId = String(entry['รหัสพนักงาน']);
+      if (empId && !isNaN(empId) && empId.length > 2) {
+        entry.id = empId;
+        results.push(entry);
+      }
+    });
+    return results;
+  };
+
+  const handleFileUpload = async (event) => {
+    const file = event.target.files[0];
+    if (!file || !user) return;
+    setUploading(true);
+
+    const reader = new FileReader();
+    reader.onload = async (e) => {
+      try {
+        const rows = parseLatestCSV(e.target.result);
+        if (rows.length === 0) {
+          alert("ไม่พบข้อมูลพนักงานในไฟล์ โปรดตรวจสอบรหัสพนักงาน");
+          setUploading(false);
+          return;
+        }
+
+        const dataCol = collection(db, 'artifacts', appId, 'public', 'data', 'participants');
+        const oldDocs = await getDocs(dataCol);
+        const deleteBatch = writeBatch(db);
+        oldDocs.forEach(d => deleteBatch.delete(d.ref));
+        await deleteBatch.commit();
+
+        const batch = writeBatch(db);
+        rows.forEach((row) => {
+          const docRef = doc(db, 'artifacts', appId, 'public', 'data', 'participants', row.id);
+          batch.set(docRef, row);
+        });
+
+        const metaRef = doc(db, 'artifacts', appId, 'public', 'data', 'metadata', 'config');
+        batch.set(metaRef, { updatedAt: serverTimestamp(), total: rows.length }, { merge: true });
+
+        await batch.commit();
+        alert(`สำเร็จ! อัปโหลดพนักงานทั้ง ${rows.length} ท่านเข้าสู่ระบบแล้ว ✨`);
+      } catch (err) {
+        console.error(err);
+        alert("เกิดข้อผิดพลาดในการบันทึกข้อมูล");
+      } finally {
+        setUploading(false);
+        event.target.value = null;
+      }
+    };
+    reader.readAsText(file);
+  };
+
+  const handleAdminLogin = () => {
+    if (passcode === ADMIN_PASSCODE) {
+      setIsAdmin(true);
+      setShowAdminLogin(false);
+      setPasscode('');
+    } else {
+      alert("รหัสผ่านไม่ถูกต้อง ❌");
+    }
+  };
+
+  // 5. UI Helpers
+  const getVehicleInfo = (person, direction) => {
+    const list = direction === 'go' ? 
+      ['go_Bus 1', 'go_Bus 2', 'go_Bus 3', 'go_Bus 4', 'go_Van 1', 'go_Van 2', 'go_Van 3', 'go_Bus 5', 'go_Van 4'] :
+      ['back_Bus 1', 'back_Bus 2', 'back_Bus 3', 'back_Bus 4', 'back_Van 1', 'back_Van 2', 'back_Van 3', 'back_Bus 5', 'back_Van 4'];
+    
+    const foundKey = list.find(k => String(person[k]) === '1' || String(person[k]) === '1.0');
+    if (foundKey) {
+      return foundKey.replace('go_', '').replace('back_', '');
+    }
+    return null;
+  };
+
+  const filteredData = useMemo(() => {
+    const term = searchTerm.trim().toLowerCase();
+    if (!term) return [];
+    return data.filter(p => 
+      (p['ชื่อ-สกุล'] && String(p['ชื่อ-สกุล']).toLowerCase().includes(term)) ||
+      (p['รหัสพนักงาน'] && String(p['รหัสพนักงาน']).includes(term)) ||
+      (p['ชื่อเล่น'] && String(p['ชื่อเล่น']).toLowerCase().includes(term))
+    ).slice(0, 10);
+  }, [searchTerm, data]);
+
+  if (loading) {
+    return (
+      <div className="min-h-screen flex items-center justify-center bg-white p-6">
+        <RefreshCw size={40} className="text-[#f69988] animate-spin" />
+      </div>
+    );
+  }
+
+  return (
+    <div className="min-h-screen bg-[#fffcfb] font-sans text-gray-900 pb-12">
+      {/* Header */}
+      <header className="bg-white border-b sticky top-0 z-20 px-5 py-4 flex justify-between items-center shadow-sm">
+        <div className="flex items-center gap-3">
+          <img src={LOGO_URL} alt="Logo" className="h-8 md:h-10" onError={(e) => {setImageError(true); e.target.style.display='none'}} />
+          {imageError && <div className="bg-[#f69988] text-white p-1.5 rounded-lg font-black text-[10px]">FASCINO</div>}
+          <div className="h-8 w-[1.5px] bg-gray-100"></div>
+          <div>
+            <h1 className="text-[#f69988] font-black text-xs md:text-sm uppercase tracking-tighter">Training 2026</h1>
+            <p className="text-[8px] text-gray-400 font-bold uppercase tracking-widest mt-0.5">FASHOF Group</p>
+          </div>
+        </div>
+        <div className="flex flex-col items-end">
+          <button onClick={isAdmin ? () => setIsAdmin(false) : () => setShowAdminLogin(true)} className={`p-2 rounded-xl transition-all ${isAdmin ? 'bg-orange-100 text-[#f69988]' : 'text-gray-300 hover:text-[#f69988]'}`}>
+            {isAdmin ? <LogOut size={18} /> : <Settings size={18} />}
+          </button>
+          <span className="text-[7px] text-gray-400 font-black mt-1 uppercase leading-none">อัปเดต: {String(lastUpdated || 'SYNCING')}</span>
+        </div>
+      </header>
+
+      <main className="max-w-md mx-auto p-5 space-y-8">
+        {!isAdmin ? (
+          <>
+            <section className="text-center space-y-3 pt-6 animate-in fade-in duration-1000">
+              <h2 className="text-2xl font-black text-gray-800 leading-tight">Product Training 2026 รุ่นที่ 1</h2>
+              <div className="space-y-1">
+                <p className="text-[#f69988] font-bold flex items-center justify-center gap-2 text-sm"><MapPin size={16} /> ภูสักธารรีสอร์ท จ.นครนายก</p>
+                <p className="text-gray-500 font-medium text-xs tracking-wide">14-15 พฤษภาคม 2026</p>
+              </div>
+            </section>
+
+            {/* Search Input */}
+            <section className="space-y-4">
+              <div className="relative">
+                <Search size={20} className="absolute left-4 top-1/2 -translate-y-1/2 text-gray-300" />
+                <input
+                  type="text"
+                  placeholder="พิมพ์ชื่อ หรือรหัสพนักงาน"
+                  className="w-full pl-12 pr-4 py-5 bg-white border-2 border-transparent shadow-2xl shadow-orange-100/40 rounded-[2rem] focus:outline-none focus:ring-4 focus:ring-[#f69988]/10 focus:border-[#f69988] font-bold transition-all text-gray-700"
+                  value={searchTerm}
+                  onChange={(e) => {setSearchTerm(e.target.value); if (selectedPerson) setSelectedPerson(null)}}
+                />
+                
+                {searchTerm && !selectedPerson && (
+                  <div className="absolute w-full mt-3 bg-white border border-orange-50 rounded-[2rem] shadow-2xl z-30 overflow-hidden divide-y divide-gray-50 animate-in slide-in-from-top-2">
+                    {filteredData.length > 0 ? filteredData.map(p => (
+                      <button key={p.id} onClick={() => {setSelectedPerson(p); setSearchTerm('')}} className="w-full text-left px-6 py-5 hover:bg-orange-50 flex items-center justify-between group transition-all">
+                        <div>
+                          <p className="font-black text-gray-800 group-hover:text-[#f69988]">{String(p['ชื่อ-สกุล'])} ({String(p['ชื่อเล่น'])})</p>
+                          <p className="text-[10px] text-gray-400 font-black uppercase mt-0.5">ID: {String(p['รหัสพนักงาน'])} • {String(p['สาขา/แผนก'])}</p>
+                        </div>
+                        <ChevronRight size={18} className="text-gray-200 group-hover:text-[#f69988] transition-all" />
+                      </button>
+                    )) : (
+                      <div className="px-5 py-10 text-center space-y-2 text-gray-400">
+                         <AlertCircle size={24} className="mx-auto opacity-50" />
+                         <p className="font-bold text-sm">ไม่พบข้อมูลพนักงาน</p>
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+            </section>
+
+            {/* Employee Card */}
+            {selectedPerson && (
+              <div className="animate-in zoom-in-95 duration-500">
+                <div className="bg-white rounded-[3rem] shadow-2xl shadow-orange-100/50 overflow-hidden border-4 border-white relative">
+                  {/* Card Header */}
+                  <div className="bg-[#f69988] p-8 text-white relative overflow-hidden">
+                    <div className="absolute -right-8 -bottom-8 opacity-10 rotate-12"><User size={180} /></div>
+                    <div className="flex justify-between items-start mb-6">
+                      <div className="bg-white/20 px-4 py-1.5 rounded-full text-[10px] font-black backdrop-blur-sm tracking-widest uppercase border border-white/10">ID: {String(selectedPerson['รหัสพนักงาน'])}</div>
+                      <button onClick={() => setSelectedPerson(null)} className="p-2 bg-white/20 hover:bg-white/30 rounded-full transition-all"><X size={20} /></button>
+                    </div>
+                    <div className="relative z-10">
+                      <h3 className="text-3xl font-black mb-1 leading-tight">{String(selectedPerson['ชื่อ-สกุล'])}</h3>
+                      <p className="text-orange-50 font-black text-xs opacity-90 tracking-widest uppercase mb-2">{String(selectedPerson['ตำแหน่ง'])}</p>
+                      <div className="inline-flex items-center gap-1.5 px-3 py-1 bg-white/10 rounded-lg text-[10px] font-bold uppercase tracking-wider">
+                         <MapIcon size={12} /> {String(selectedPerson['สาขา/แผนก'])}
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Card Content */}
+                  <div className="p-8 space-y-8">
+                    {/* ข้อมูลที่พักและที่นั่งอบรม */}
+                    <div className="grid grid-cols-2 gap-4">
+                      <div className="p-5 bg-gray-50 rounded-[2rem] space-y-1.5 border border-gray-100/50 relative overflow-hidden">
+                        <div className="flex items-center gap-2">
+                           <Home size={16} className="text-[#f69988]" />
+                           <p className="text-[9px] uppercase text-gray-400 font-black tracking-widest leading-none">อาคาร / ห้องพัก</p>
+                        </div>
+                        <span className="font-black text-xl text-gray-800 block">{String(selectedPerson['ตึก'] || '-')} / {String(selectedPerson['หมายเลขห้อง'] || '-')}</span>
+                      </div>
+                      <div className="p-5 bg-gray-50 rounded-[2rem] space-y-1.5 border border-gray-100/50">
+                        <div className="flex items-center gap-2">
+                           <Armchair size={16} className="text-[#f69988]" />
+                           <p className="text-[9px] uppercase text-gray-400 font-black tracking-widest leading-none">ที่นั่งอบรม</p>
+                        </div>
+                        <span className="font-black text-xl text-gray-800 block">{String(selectedPerson['ที่นั่งอบรม'] || '-')}</span>
+                      </div>
+                    </div>
+
+                    {/* เพื่อนร่วมห้อง */}
+                    <div className="bg-blue-50/30 rounded-[2.5rem] p-6 space-y-4 border border-blue-100/50">
+                      <div className="flex items-center justify-between border-b border-blue-100 pb-3 mb-2">
+                         <div className="flex items-center gap-2">
+                           <div className="p-1.5 bg-blue-400 rounded-lg shadow-sm"><BedDouble size={12} className="text-white" /></div>
+                           <p className="text-[10px] uppercase text-blue-500 font-black tracking-widest">เพื่อนร่วมห้อง 💤</p>
+                         </div>
+                         <Sparkles size={14} className="text-blue-300 animate-pulse" />
+                      </div>
+                      <div className="space-y-3">
+                        {roommates.length > 0 ? roommates.map(roomie => (
+                          <div key={roomie.id} className="flex items-center gap-3 bg-white/60 p-3 rounded-2xl border border-white">
+                             <div className="w-8 h-8 rounded-full bg-blue-100 flex items-center justify-center text-blue-500 font-black text-[10px]">
+                                {String(roomie['ชื่อเล่น']).charAt(0)}
+                             </div>
+                             <div>
+                                <p className="text-xs font-black text-gray-700">{String(roomie['ชื่อ-สกุล'])}</p>
+                                <p className="text-[9px] text-blue-400 font-bold uppercase tracking-tight">คุณ{String(roomie['ชื่อเล่น'])} • {String(roomie['สาขา/แผนก'])}</p>
+                             </div>
+                          </div>
+                        )) : (
+                          <div className="text-center py-2">
+                             <p className="text-[10px] text-blue-300 font-bold italic">พื้นที่ส่วนตัว พักผ่อนชิลล์ๆ คนเดียวเลยจ้า ✨</p>
+                          </div>
+                        )}
+                      </div>
+                    </div>
+
+                    {/* ข้อมูลประกาศและโต๊ะอาหาร */}
+                    <div className="grid grid-cols-2 gap-4">
+                      <div className="p-5 bg-orange-50/20 rounded-[2rem] space-y-1.5 border border-orange-100/30">
+                        <div className="flex items-center gap-2">
+                           <Award size={16} className="text-[#f69988]" />
+                           <p className="text-[9px] uppercase text-[#f69988] font-black tracking-widest leading-none">ลำดับรับประกาศ</p>
+                        </div>
+                        <span className="font-black text-lg text-gray-800 block">{String(selectedPerson['ลำดับรับประกาศ'] || '-')}</span>
+                      </div>
+                      <div className="p-5 bg-orange-50/20 rounded-[2rem] space-y-1.5 border border-orange-100/30">
+                        <div className="flex items-center gap-2">
+                           <Utensils size={16} className="text-[#f69988]" />
+                           <p className="text-[9px] uppercase text-[#f69988] font-black tracking-widest leading-none">โต๊ะทานข้าว</p>
+                        </div>
+                        <span className="font-black text-lg text-gray-800 block">โต๊ะ {String(selectedPerson['โต๊ะทานข้าว'] || '-')}</span>
+                      </div>
+                    </div>
+
+                    {/* ข้อมูลการเดินทาง */}
+                    <div className="bg-gray-50/80 rounded-[2.5rem] p-7 space-y-6 border border-gray-100">
+                      <div className="flex items-center gap-2 border-b border-gray-200 pb-3 mb-2">
+                         <div className="p-1.5 bg-[#f69988] rounded-lg shadow-sm"><Bus size={12} className="text-white" /></div>
+                         <p className="text-[10px] uppercase text-[#f69988] font-black tracking-[0.2em]">การเดินทาง 🚌</p>
+                      </div>
+                      <div className="space-y-6">
+                        <div className="flex items-start gap-5">
+                          <div className="w-10 h-10 rounded-2xl bg-white text-green-500 flex items-center justify-center shrink-0 shadow-sm border border-green-50"><ArrowRight size={22} /></div>
+                          <div>
+                            <p className="text-[9px] text-gray-400 font-black uppercase mb-1 tracking-widest">ขาไป ({String(selectedPerson['การเดินทางขาไป'] || 'จุดนัดพบ')})</p>
+                            <p className="text-base font-black text-gray-800 leading-tight">{getVehicleInfo(selectedPerson, 'go') || 'ตรวจสอบประกาศ'}</p>
+                          </div>
+                        </div>
+                        <div className="flex items-start gap-5">
+                          <div className="w-10 h-10 rounded-2xl bg-white text-orange-500 flex items-center justify-center shrink-0 shadow-sm border border-orange-50"><ArrowRight size={22} className="rotate-180" /></div>
+                          <div>
+                            <p className="text-[9px] text-gray-400 font-black uppercase mb-1 tracking-widest">ขากลับ ({String(selectedPerson['การเดินทางขากลับ'] || 'จุดเดิม')})</p>
+                            <p className="text-base font-black text-gray-800 leading-tight">{getVehicleInfo(selectedPerson, 'back') || 'ตรวจสอบประกาศ'}</p>
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+
+                    {/* แพ้อาหาร */}
+                    <div className="flex items-center gap-5 p-6 bg-red-50/50 rounded-[2rem] border border-red-100">
+                      <div className="p-3.5 bg-white rounded-2xl text-red-500 shadow-sm border border-red-50"><Info size={24} /></div>
+                      <div className="flex-1">
+                        <p className="text-[9px] font-black text-red-400 uppercase tracking-widest mb-1 leading-none">ข้อมูลการแพ้อาหาร 🍽️</p>
+                        <p className="text-lg font-black text-red-700 leading-tight">{( !selectedPerson['แพ้อาหาร'] || String(selectedPerson['แพ้อาหาร']) === 'ไม่แพ้' || String(selectedPerson['แพ้อาหาร']) === '0') ? 'ไม่มีแพ้ ✨' : String(selectedPerson['แพ้อาหาร'])}</p>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {!selectedPerson && (
+              <div className="pt-12 text-center space-y-4">
+                 <div className={`w-20 h-20 bg-white rounded-[2rem] flex items-center justify-center mx-auto shadow-2xl transition-all duration-1000 ${dbStatus === 'online' ? 'scale-110 border-4 border-green-50' : 'opacity-20 grayscale'}`}>
+                    <Database size={30} className={dbStatus === 'online' ? 'text-green-400' : 'text-gray-300'} />
+                 </div>
+                 <div className="space-y-1">
+                    <p className="text-[9px] font-black uppercase tracking-[0.4em] text-gray-300">Syncing Engine</p>
+                    <p className={`text-[10px] font-black uppercase ${dbStatus === 'online' ? 'text-green-500' : 'text-gray-400'}`}>
+                      {dbStatus === 'online' ? `${data.length} Participants Ready` : 'Connecting to Cloud...'}
+                    </p>
+                 </div>
+              </div>
+            )}
+          </>
+        ) : (
+          /* Admin View */
+          <div className="space-y-8 animate-in slide-in-from-bottom-6 duration-700 pb-20">
+             <div className="text-center space-y-2">
+                <div className="inline-flex p-5 bg-orange-100 rounded-[2.5rem] text-[#f69988] mb-2"><Upload size={40} /></div>
+                <h2 className="text-3xl font-black text-gray-800 tracking-tight">FASHOF Cloud Import</h2>
+                <p className="text-sm text-gray-500 font-medium px-8 text-center leading-relaxed">อัปโหลดไฟล์ล่าสุด (07052026) เพื่อเริ่มซิงค์ข้อมูลชุดใหม่เข้าสู่ระบบ Cloud</p>
+             </div>
+
+             <div className="bg-white border-4 border-dashed border-orange-50 rounded-[3rem] p-10 flex flex-col items-center justify-center space-y-6 hover:border-[#f69988] transition-all relative group">
+                <input type="file" accept=".csv" onChange={handleFileUpload} disabled={uploading} className="absolute inset-0 opacity-0 cursor-pointer z-10" />
+                <div className="p-6 bg-orange-50 rounded-full group-hover:scale-110 transition-all duration-500">
+                   {uploading ? <RefreshCw size={48} className="text-[#f69988] animate-spin" /> : <FileText size={48} className="text-gray-300 group-hover:text-[#f69988]" />}
+                </div>
+                <div className="text-center space-y-2">
+                  <p className="font-black text-gray-800 text-xl">{uploading ? "กำลังประมวลผล..." : "กดเพื่ออัปโหลดไฟล์ CSV"}</p>
+                  <div className="flex items-center justify-center gap-2 bg-orange-100 text-[#f69988] px-5 py-2 rounded-full">
+                    <Users size={16} />
+                    <span className="text-xs font-black uppercase tracking-tight">Cloud: {data.length} รายชื่อ</span>
+                  </div>
+                </div>
+             </div>
+
+             <div className="bg-white p-8 rounded-[2.5rem] border border-gray-100 shadow-sm space-y-5">
+                <p className="text-[10px] font-black text-gray-400 uppercase tracking-[0.2em] border-b pb-2">พรีวิวพนักงานล่าสุดในระบบ</p>
+                <div className="space-y-3">
+                   {data.length > 0 ? data.slice(0,8).map(p => (
+                     <div key={p.id} className="flex justify-between items-center p-4 bg-gray-50 rounded-2xl overflow-hidden">
+                       <span className="font-black text-xs text-gray-700 truncate mr-2">{String(p['ชื่อ-สกุล'])}</span>
+                       <span className="text-[9px] font-bold text-[#f69988] bg-white px-2 py-1 rounded shadow-sm shrink-0">ID: {String(p['รหัสพนักงาน'])}</span>
+                     </div>
+                   )) : <div className="text-center py-10 text-gray-300 text-sm font-bold italic">ระบบยังไม่มีข้อมูล</div>}
+                </div>
+             </div>
+          </div>
+        )}
+      </main>
+
+      {/* Admin Login Modal */}
+      {showAdminLogin && (
+        <div className="fixed inset-0 bg-gray-900/80 backdrop-blur-xl z-50 flex items-center justify-center p-6">
+          <div className="bg-white rounded-[3.5rem] p-12 w-full max-w-xs shadow-2xl border-8 border-orange-50 animate-in zoom-in-95">
+            <h3 className="text-xl font-black text-center mb-8 tracking-widest text-gray-800 uppercase">Admin Mode</h3>
+            <input 
+              type="password" placeholder="•••"
+              className="w-full text-center text-5xl tracking-[0.4em] py-6 border-4 border-gray-50 rounded-3xl outline-none focus:border-[#f69988] mb-8 font-black bg-gray-50 text-gray-700"
+              value={passcode} onChange={(e) => setPasscode(e.target.value)} autoFocus
+              onKeyDown={(e) => e.key === 'Enter' && handleAdminLogin()}
+            />
+            <div className="space-y-4">
+              <button onClick={handleAdminLogin} className="w-full py-5 bg-[#f69988] text-white rounded-[2rem] font-black shadow-xl shadow-orange-200 active:scale-95 transition-all text-sm uppercase tracking-widest">Login</button>
+              <button onClick={() => setShowAdminLogin(false)} className="w-full text-[10px] font-black text-gray-400 uppercase tracking-widest text-center">Cancel</button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};
+
+export default App;
